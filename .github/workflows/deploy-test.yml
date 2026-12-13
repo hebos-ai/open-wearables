@@ -102,6 +102,40 @@ jobs:
           docker push "$REGISTRY/$ECR_REPOSITORY:$TAG"
           docker push "$REGISTRY/$ECR_REPOSITORY:test"
 
+      # ISO 27001 (revisión del 11-12-2026): el 22 de test y preview ya no está abierto a internet.
+      # Se abre solo a la IP de este runner justo antes del SSH y se cierra al acabar, pase lo que pase
+      # (igual que el despliegue a prod). Credenciales propias de este paso: no pisa las del job.
+      - name: Abrir el 22 a este runner
+        id: ssh_abrir
+        env:
+          HOST: ${{ secrets.TEST_HOST }}
+          ROL_SSH: arn:aws:iam::627625168123:role/hebos-github-actions-staging
+        run: |
+          set -euo pipefail
+          export AWS_REGION=eu-west-3 AWS_DEFAULT_REGION=eu-west-3
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "ERROR: el job necesita permissions: id-token: write"; exit 1; fi
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | sed -E 's/.*"value":"([^"]+)".*/\1/')
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "$ROL_SSH" --role-session-name "gha-ssh-$GITHUB_RUN_ID" \
+            --web-identity-token "$TOKEN" --duration-seconds 900 --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
+          read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<<"$CREDS"
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+          DEST=$(getent ahostsv4 "$HOST" | awk 'NR==1{print $1}')
+          SG=$(aws ec2 describe-instances --filters "Name=ip-address,Values=$DEST" \
+            --query 'Reservations[0].Instances[0].SecurityGroups[?GroupName==`hebos-test-sg` || GroupName==`hebos-preview-sg`].GroupId | [0]' --output text)
+          if [[ "$SG" != sg-* ]]; then echo "El destino no es test ni preview: no se abre nada"; exit 0; fi
+          IP=$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')
+          if ! [[ "$IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "ERROR: IP pública del runner no válida: '$IP'"; exit 1; fi
+          PERM="[{\"IpProtocol\":\"tcp\",\"FromPort\":22,\"ToPort\":22,\"IpRanges\":[{\"CidrIp\":\"$IP/32\",\"Description\":\"gha-temporal ${GITHUB_REPOSITORY#*/} run ${GITHUB_RUN_ID} $(date -u +%s)\"}]}]"
+          if ! RULE=$(aws ec2 authorize-security-group-ingress --group-id "$SG" --ip-permissions "$PERM" \
+                --query 'SecurityGroupRules[0].SecurityGroupRuleId' --output text 2>&1); then
+            # Ya abierto para esta IP por otro job: se usa y no se cierra aquí (lo cierra su job o la limpieza de hebos-infra).
+            if grep -q InvalidPermission.Duplicate <<<"$RULE"; then echo "22 ya abierto a $IP/32 por otro job"; exit 0; fi
+            echo "$RULE"; exit 1
+          fi
+          echo "sg=$SG" >> "$GITHUB_OUTPUT"
+          echo "rule=$RULE" >> "$GITHUB_OUTPUT"
+          echo "22 abierto a $IP/32 ($RULE)"
+
       - name: Deploy to test EC2
         uses: appleboy/ssh-action@v1.2.0
         with:
@@ -162,3 +196,21 @@ jobs:
             comprobar open-wearables-worker running 5
             comprobar open-wearables-beat running 5
             echo deploy_ok
+
+      - name: Cerrar el 22
+        if: always() && steps.ssh_abrir.outputs.rule != ''
+        env:
+          SG: ${{ steps.ssh_abrir.outputs.sg }}
+          RULE: ${{ steps.ssh_abrir.outputs.rule }}
+          ROL_SSH: arn:aws:iam::627625168123:role/hebos-github-actions-staging
+        run: |
+          set -euo pipefail
+          export AWS_REGION=eu-west-3 AWS_DEFAULT_REGION=eu-west-3
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "ERROR: el job necesita permissions: id-token: write"; exit 1; fi
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | sed -E 's/.*"value":"([^"]+)".*/\1/')
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "$ROL_SSH" --role-session-name "gha-ssh-$GITHUB_RUN_ID" \
+            --web-identity-token "$TOKEN" --duration-seconds 900 --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
+          read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<<"$CREDS"
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+          aws ec2 revoke-security-group-ingress --group-id "$SG" --security-group-rule-ids "$RULE" --output text >/dev/null
+          echo "22 cerrado ($RULE)"
