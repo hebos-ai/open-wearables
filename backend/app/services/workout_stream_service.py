@@ -11,7 +11,10 @@ Where the samples come from, in order:
 1. **Stored samples** - ``data_point_series`` rows of the workout's user and
    provider that fall inside the workout window. This covers every integration
    that already writes per-sample data (FIT files parsed by ``fit_parser``,
-   Apple HealthKit / Health Connect SDK heart rate, ...).
+   Apple HealthKit / Health Connect SDK heart rate, workout route, ...). Phone
+   stores have no speed or running-cadence series of their own: speed and
+   distance come from distance increments and, in foot sports, cadence (steps
+   per minute) from step increments, always of the workout's own device.
 2. **Polar on demand** - Polar AccessLink does not push samples; they are read
    from ``GET /v3/exercises/{id}?samples=true&route=true`` when asked for.
 
@@ -87,6 +90,26 @@ _DISTANCE_INCREMENT_SERIES: tuple[SeriesType, ...] = (
 #: An increment whose next one starts later than this is a pause: no speed is
 #: derived across it (it would be an average over the pause, not a measurement).
 MAX_INCREMENT_GAP_SEC = 30.0
+
+#: Step series written as INCREMENTS (each sample = steps taken since the previous one).
+#: Apple HealthKit and Health Connect have no running-cadence type: the cadence a
+#: running watch shows is these steps per minute. Only foot sports get it (on a bike
+#: or in the pool the wrist still "counts steps", which is not a cadence).
+_STEP_INCREMENT_SERIES: tuple[SeriesType, ...] = (SeriesType.steps,)
+
+#: Workout types whose cadence is steps per minute (both feet, like Garmin's
+#: ``stepsPerMinute``).
+FOOT_WORKOUT_TYPES: frozenset[str] = frozenset(
+    {"running", "trail_running", "treadmill", "walking", "hiking", "mountaineering"}
+)
+
+#: Health Connect writes steps in records of about a minute; HealthKit's are shorter.
+#: A longer gap is a pause: no cadence is derived across it.
+MAX_STEP_GAP_SEC = 90.0
+
+#: A cadence column with fewer points than this is a workout statistic (Samsung's
+#: ``meanCadence`` / ``maxCadence`` stored at the end), not a measured series.
+MIN_MEASURED_POINTS = 3
 
 #: Hard cap on grid length (24 h at 1 s), to keep one response bounded.
 MAX_SAMPLES = 86_400
@@ -233,6 +256,45 @@ def distance_increments_to_points(
     return points
 
 
+def steps_to_cadence_points(
+    increments: list[tuple[datetime, float]],
+) -> list[tuple[datetime, str, float]]:
+    """Step increments ``(start, steps)`` -> ``cadence`` points in steps per minute.
+
+    Each increment covers from its start to the start of the next one, so its cadence
+    is ``steps / gap * 60``. The last one has no known end and adds nothing; a gap
+    longer than ``MAX_STEP_GAP_SEC`` is a pause and adds nothing either.
+    """
+    ordered = sorted((at, v) for at, v in increments if v is not None and v >= 0)
+    points: list[tuple[datetime, str, float]] = []
+    for k in range(len(ordered) - 1):
+        at, steps = ordered[k]
+        gap = (ordered[k + 1][0] - at).total_seconds()
+        if 0 < gap <= MAX_STEP_GAP_SEC:
+            points.append((at, "cadence", round(steps / gap * 60, 1)))
+    return points
+
+
+def pick_increment_series(
+    rows: list[tuple[datetime, int, float | None, Any]],
+    own_source_id: Any,
+) -> list[tuple[datetime, float]]:
+    """The one increment series of a workout, among ``(recorded_at, type_id, value, source_id)``.
+
+    A phone and a watch both write distance and steps while the athlete runs with both:
+    adding them up counts the run twice. The workout's own device (its data source) wins;
+    without samples from it, the densest series of a single device and type.
+    """
+    groups: dict[tuple[Any, int], list[tuple[datetime, float]]] = {}
+    for at, type_id, value, source_id in rows:
+        if value is not None:
+            groups.setdefault((source_id, type_id), []).append((at, float(value)))
+    if not groups:
+        return []
+    own = [g for (source_id, _), g in groups.items() if source_id == own_source_id]
+    return max(own or list(groups.values()), key=len)
+
+
 def series_to_stream(
     points: list[tuple[datetime, str, float]],
     start: datetime,
@@ -323,15 +385,24 @@ class WorkoutStreamService:
         ]
         if not any(column in ("speed", "distance") for _, column, _ in points):
             points += self._speed_from_distance(db, sources, record)
+        measured_cadence = sum(1 for _, column, _ in points if column == "cadence")
+        if (record.type or "").lower() in FOOT_WORKOUT_TYPES and measured_cadence < MIN_MEASURED_POINTS:
+            points = [p for p in points if p[1] != "cadence"]
+            points += self._cadence_from_steps(db, sources, record)
         return series_to_stream(points, record.start_datetime, record.end_datetime)
 
-    def _speed_from_distance(
-        self, db: DbSession, sources: Any, record: EventRecord
-    ) -> list[tuple[datetime, str, float]]:
-        """Speed and distance from distance increments, for workouts without a speed series."""
-        type_ids = [get_series_type_id(s) for s in _DISTANCE_INCREMENT_SERIES]
+    def _increments(
+        self, db: DbSession, sources: Any, record: EventRecord, series: tuple[SeriesType, ...]
+    ) -> list[tuple[datetime, float]]:
+        """The workout's own increment series of one kind (distance, steps) in its window."""
+        type_ids = [get_series_type_id(s) for s in series]
         rows = db.execute(
-            select(DataPointSeries.recorded_at, DataPointSeries.series_type_definition_id, DataPointSeries.value)
+            select(
+                DataPointSeries.recorded_at,
+                DataPointSeries.series_type_definition_id,
+                DataPointSeries.value,
+                DataPointSeries.data_source_id,
+            )
             .where(
                 DataPointSeries.data_source_id.in_(sources),
                 DataPointSeries.series_type_definition_id.in_(type_ids),
@@ -341,14 +412,21 @@ class WorkoutStreamService:
             )
             .order_by(DataPointSeries.recorded_at)
         ).all()
-        by_type: dict[int, list[tuple[datetime, float]]] = {}
-        for at, type_id, value in rows:
-            if value is not None:
-                by_type.setdefault(type_id, []).append((at, float(value)))
-        if not by_type:
-            return []
-        # The workout's own distance series is the densest one in its window.
-        return distance_increments_to_points(max(by_type.values(), key=len))
+        return pick_increment_series([tuple(r) for r in rows], record.data_source_id)
+
+    def _speed_from_distance(
+        self, db: DbSession, sources: Any, record: EventRecord
+    ) -> list[tuple[datetime, str, float]]:
+        """Speed and distance from distance increments, for workouts without a speed series."""
+        increments = self._increments(db, sources, record, _DISTANCE_INCREMENT_SERIES)
+        return distance_increments_to_points(increments) if increments else []
+
+    def _cadence_from_steps(
+        self, db: DbSession, sources: Any, record: EventRecord
+    ) -> list[tuple[datetime, str, float]]:
+        """Running / walking cadence (steps per minute) from the step increments of the workout."""
+        increments = self._increments(db, sources, record, _STEP_INCREMENT_SERIES)
+        return steps_to_cadence_points(increments) if increments else []
 
     def _from_polar(self, db: DbSession, user_id: UUID, record: EventRecord) -> dict[str, Any] | None:
         from app.services.providers.factory import ProviderFactory
@@ -374,8 +452,11 @@ workout_stream_service = WorkoutStreamService()
 __all__ = [
     "STREAM_COLUMNS",
     "WorkoutStreamService",
+    "FOOT_WORKOUT_TYPES",
     "distance_increments_to_points",
+    "pick_increment_series",
     "polar_exercise_to_stream",
     "series_to_stream",
+    "steps_to_cadence_points",
     "workout_stream_service",
 ]
