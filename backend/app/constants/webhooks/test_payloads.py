@@ -93,6 +93,12 @@ EXAMPLE_PAYLOADS: dict[str, dict] = {
             "avg_speed_mps": 2.36,
             "max_speed_mps": 3.9,
             "avg_cadence": 172.0,
+            "laps": [
+                {"kind": "lap", "index": 0, "start_time": "2024-01-01T08:00:00+00:00", "elapsed_seconds": 1800.0},
+                {"kind": "lap", "index": 1, "start_time": "2024-01-01T08:30:00+00:00", "elapsed_seconds": 1800.0},
+            ],
+            "workout_effort_score": None,
+            "estimated_workout_effort_score": None,
         },
     },
     WebhookEventType.SLEEP_CREATED: {
