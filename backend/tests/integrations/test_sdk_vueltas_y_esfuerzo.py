@@ -142,9 +142,15 @@ class TestHealthKit:
     ) -> None:
         mock_svix.is_enabled.return_value = True
         user = UserFactory()
+        # The effort sample already stored (an earlier sync); in the same sync the
+        # workouts are written before the records, and a later effort reaches the
+        # consumer through its own series webhook (welabox re-reads the workout).
+        effort_first = _payload("apple", _apple_run(), [_effort("EstimatedWorkoutEffortScore", 7)])
+        effort_first["data"]["workouts"] = []
+        import_service.load_data(db, effort_first, str(user.id))
+        db.commit()
         laps = [{"type": "lap", "startDate": _iso(0), "endDate": _iso(70), "distanceM": 10000}]
-        payload = _payload("apple", _apple_run(laps=laps), [_effort("EstimatedWorkoutEffortScore", 7)])
-        import_service.load_data(db, payload, str(user.id))
+        import_service.load_data(db, _payload("apple", _apple_run(laps=laps)), str(user.id))
         db.commit()  # the webhook fires after commit
 
         kwargs = mock_emit.call_args.kwargs
