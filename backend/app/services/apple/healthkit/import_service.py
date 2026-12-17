@@ -58,6 +58,7 @@ from app.utils.structured_logging import log_structured
 
 from .device_resolution import extract_device_info
 from .sleep_service import handle_sleep_data
+from .workout_laps import laps_from_sdk_workout, moving_seconds_from_sdk_workout
 
 # Health Connect's own mg/dL converter uses exactly 18.0, so values written to HC
 # in mg/dL round-trip with a ~0.1% offset under this factor.
@@ -246,8 +247,22 @@ class ImportService:
                 original_source_name,
             )
 
+            wall_seconds = int((wjson.endDate - wjson.startDate).total_seconds())
             if duration is None:
-                duration = int((wjson.endDate - wjson.startDate).total_seconds())
+                duration = wall_seconds
+            # Hebos M6 (2026-12-17): the time in motion. HealthKit's ``duration`` is
+            # already ``HKWorkout.duration`` (pauses out); Health Connect's is the wall
+            # clock, so its pause segments come off here. Owner's decision of 17-12-2026
+            # (audit D1): the time in motion is stored, drives Hebos' load (TSS) and is
+            # shown beside the total time, like Garmin.
+            moving_seconds = moving_seconds_from_sdk_workout(wjson.segments, wjson.startDate, wjson.endDate)
+            if moving_seconds is not None and moving_seconds < duration:
+                duration = moving_seconds
+            if metrics.get("moving_time_seconds") is None and 0 < int(duration) < wall_seconds:
+                metrics["moving_time_seconds"] = int(duration)
+            # And the laps the SDK sends (HealthKit workout events, Health Connect
+            # ExerciseLap), in the FIT parser's ``segments`` shape.
+            laps = laps_from_sdk_workout(wjson.laps, wjson.startDate, wjson.endDate)
 
             # Per-sample data that rides inside the workout itself: the GPS route
             # (Health Connect, Samsung Health) and Samsung's exercise log (heart rate,
@@ -280,6 +295,7 @@ class ImportService:
             detail = EventRecordDetailCreate(
                 record_id=workout_id,
                 **metrics,
+                segments=laps,
             )
 
             yield record, detail, time_series_samples

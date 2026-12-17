@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -32,6 +32,20 @@ class Workout(BaseModel):
     max_speed_mps: float | None = Field(None, description="Maximum speed in metres per second")
     avg_cadence: float | None = Field(
         None, description="Average cadence as reported by the provider (rpm for cycling, spm for running)"
+    )
+    laps: list[dict[str, Any]] | None = Field(
+        None,
+        description=(
+            "The workout's laps, in order: ``index``, ``start_time``, ``elapsed_seconds`` and, when known,"
+            " ``distance_meters``, ``avg_heart_rate``, ``max_heart_rate``, ``avg_speed``, ``avg_power``,"
+            " ``avg_cadence``"
+        ),
+    )
+    workout_effort_score: float | None = Field(
+        None, description="Effort the athlete rated on the watch (Apple, iOS 18+), 1-10"
+    )
+    estimated_workout_effort_score: float | None = Field(
+        None, description="Effort Apple estimated for the workout (iOS 18+), 1-10"
     )
 
 

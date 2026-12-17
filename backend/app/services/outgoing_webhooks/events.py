@@ -83,6 +83,9 @@ def on_workout_created(
     avg_cadence: float | None = None,
     external_id: str | None = None,
     origin: str | None = None,
+    laps: list[dict[str, Any]] | None = None,
+    workout_effort_score: float | None = None,
+    estimated_workout_effort_score: float | None = None,
 ) -> None:
     _dispatch(
         WebhookEventType.WORKOUT_CREATED,
@@ -113,6 +116,11 @@ def on_workout_created(
                 # consumer that also receives the same workout another way can match it.
                 "external_id": external_id,
                 "origin": origin,
+                # Hebos M4/M6 (2026-12-17): laps and Apple's workout effort, the same
+                # fields as ``GET /events/workouts``.
+                "laps": laps,
+                "workout_effort_score": workout_effort_score,
+                "estimated_workout_effort_score": estimated_workout_effort_score,
             },
         },
         idempotency_key=f"workout.created.{record_id}",

@@ -1,6 +1,7 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from logging import Logger, getLogger
+from typing import TypedDict
 from uuid import UUID, uuid4
 
 from sqlalchemy import event as sa_event
@@ -56,8 +57,19 @@ from app.services.outgoing_webhooks.events import on_menstrual_cycle_created, on
 from app.services.priority_service import priority_service
 from app.services.scores.sleep_service import sleep_score_service
 from app.services.services import AppService
+from app.services.workout_extras import effort_scores_for_workouts, laps_from_segments
 from app.utils.exceptions import handle_exceptions
 from app.utils.pagination import encode_cursor
+
+
+class PowerSpeedCadence(TypedDict):
+    """Power, speed and cadence of a workout, as the webhook and the endpoints expose them."""
+
+    avg_power_watts: float | None
+    max_power_watts: float | None
+    avg_speed_mps: float | None
+    max_speed_mps: float | None
+    avg_cadence: float | None
 
 
 class EventRecordService(
@@ -489,7 +501,7 @@ class EventRecordService(
     @staticmethod
     def _power_speed_cadence(
         details: WorkoutDetails | EventRecordDetailCreate | None,
-    ) -> dict[str, float | None]:
+    ) -> PowerSpeedCadence:
         """Power, speed and cadence of a workout detail, as floats (``None`` when not reported).
 
         Shared by the ``workout.created`` webhook and the workouts endpoints so both expose
@@ -500,9 +512,13 @@ class EventRecordService(
             return float(value) if value is not None else None
 
         if details is None:
-            return dict.fromkeys(
-                ("avg_power_watts", "max_power_watts", "avg_speed_mps", "max_speed_mps", "avg_cadence"), None
-            )
+            return {
+                "avg_power_watts": None,
+                "max_power_watts": None,
+                "avg_speed_mps": None,
+                "max_speed_mps": None,
+                "avg_cadence": None,
+            }
         return {
             "avg_power_watts": _f(details.average_watts),
             "max_power_watts": _f(details.max_watts),
@@ -517,6 +533,7 @@ class EventRecordService(
         data_source: DataSource,
         detail: EventRecordDetailCreate,
         origin: str | None = None,
+        effort: dict[str, float | None] | None = None,
     ) -> None:
         """Fire the appropriate outgoing webhook for a newly created event record.
 
@@ -607,6 +624,9 @@ class EventRecordService(
                     avg_pace_sec_per_km=avg_pace,
                     external_id=record.external_id,
                     origin=origin,
+                    laps=laps_from_segments(detail.segments),
+                    workout_effort_score=(effort or {}).get("workout_effort_score"),
+                    estimated_workout_effort_score=(effort or {}).get("estimated_workout_effort_score"),
                     **EventRecordService._power_speed_cadence(detail),
                 )
 
@@ -659,6 +679,21 @@ class EventRecordService(
         if not dispatches:
             return
 
+        # Hebos M4 (2026-12-17): Apple's workout effort, when its sample is already in
+        # (it may come in the same sync as the workout, or in a later one).
+        efforts: dict[UUID, dict[str, float | None]] = {}
+        workouts_by_user: dict[UUID, list[tuple[UUID, datetime, datetime]]] = {}
+        for record, data_source, _ in dispatches:
+            if (record.category or "").lower() == "workout" and data_source.user_id is not None:
+                workouts_by_user.setdefault(data_source.user_id, []).append(
+                    (record.id, record.start_datetime, record.end_datetime)
+                )
+        for owner, windows in workouts_by_user.items():
+            try:
+                efforts.update(effort_scores_for_workouts(db_session, owner, windows))
+            except Exception:  # noqa: BLE001 - the webhook must go out even without the effort
+                self.logger.warning("Could not read the workout effort for user %s", owner, exc_info=True)
+
         # Detach so expire_on_commit doesn't expire these; reading expired attributes
         # inside after_commit (committed session) would raise. Only loaded scalars are
         # read, and these objects are local (callers get only IDs), so detaching is safe.
@@ -670,7 +705,7 @@ class EventRecordService(
         @sa_event.listens_for(db_session, "after_commit", once=True)
         def _dispatch_bulk_webhooks(session: DbSession) -> None:  # noqa: ARG001
             for record, data_source, detail in dispatches:
-                self._emit_event_record_webhook(record, data_source, detail, origin)
+                self._emit_event_record_webhook(record, data_source, detail, origin, efforts.get(record.id))
 
     @handle_exceptions
     def _get_records_with_filters(
@@ -760,6 +795,9 @@ class EventRecordService(
                     previous_cursor = encode_cursor(first_record.start_datetime, first_record.id, "prev")
 
         computed_hr = self._resolve_avg_hr(db_session, [r for r, _ in records])
+        efforts = effort_scores_for_workouts(
+            db_session, user_id, [(r.id, r.start_datetime, r.end_datetime) for r, _ in records]
+        )
 
         data = []
         for record, data_source in records:
@@ -782,6 +820,9 @@ class EventRecordService(
                 elevation_gain_meters=float(details.total_elevation_gain)
                 if details and details.total_elevation_gain
                 else None,
+                laps=laps_from_segments(details.segments) if details else None,
+                workout_effort_score=efforts.get(record.id, {}).get("workout_effort_score"),
+                estimated_workout_effort_score=efforts.get(record.id, {}).get("estimated_workout_effort_score"),
                 **self._power_speed_cadence(details),
             )
             data.append(workout)
