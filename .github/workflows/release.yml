@@ -1,0 +1,296 @@
+name: release
+
+# Release a PRODUCCIÓN, igual que api, clinic-back y clinic-front: Releases → Draft new release → tag vX.Y.Z
+# desde main → Publish. Va DESPUÉS de las tres del núcleo y con la misma versión (orden de una release entera en
+# hebos-infra, prod/RUNBOOK-SALIDA.md §1).
+#
+#   1. sin puerta «Probado»: este repo es PÚBLICO y no puede llamar a los workflows privados de
+#      hebos-infra (la regla está en modo aviso desde el 11-12-2026). No hay previews de OW.
+#   2. ¿hay cambios? Si la imagen que saldría es la misma que la de la release anterior (y esa terminó bien), o es
+#      la que ya corre en producción, no se despliega y la release queda en verde.
+#   3. reetiqueta en ECR la imagen de test de ese commit (`test-<sha>`, sin reconstruir) como vX.Y.Z y `prod`;
+#   4. despliega en la EC2 de extras (/opt/hebos/prod-extras) por SSM, sin SSH: respaldo del .env, cambia
+#      OPEN_WEARABLES_IMAGE_TAG, `docker compose pull` + `up -d --no-deps` solo de open-wearables-api open-wearables-worker open-wearables-beat, y espera a que estén sanos;
+#   5. smoke: https://wearables.hebos.ai/health en 200. La API migra al arrancar (alembic): se espera a healthy antes que worker y beat.
+#
+# Environment `production` de este repo: solo tags v*; secrets AWS_ROLE_ARN_PROD (rol
+# hebos-github-actions-prod-extras, prod/terraform/iam.tf de hebos-infra) y EXTRAS_INSTANCE_ID (EC2 de extras).
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: eu-west-3
+  ECR_REPOSITORY: hebos/open-wearables
+  TAG_VAR: OPEN_WEARABLES_IMAGE_TAG
+  SERVICES: "open-wearables-api open-wearables-worker open-wearables-beat"
+  # Carpetas que entran en la imagen: deploy-test solo construye cuando cambian (vacío = todo el repo).
+  IMAGE_PATHS: "backend"
+  HEALTH_URL: "https://wearables.hebos.ai/health"
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Solo vX.Y.Z
+        id: meta
+        env:
+          REF: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$PRERELEASE" != "false" ]; then
+            echo "ERROR: $REF no es una release de producción (vX.Y.Z, no prerelease). Test se despliega solo con deploy-test."
+            exit 1
+          fi
+          echo "tag=$REF" >> "$GITHUB_OUTPUT"
+
+  # Solo se despliega si hay cambios: la imagen sale del último commit que tocó IMAGE_PATHS hasta el tag. Si es el
+  # mismo que en la release anterior y el despliegue de esa terminó bien, producción ya lo tiene.
+  cambios:
+    needs: resolve
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      saltar: ${{ steps.comparar.outputs.saltar }}
+      fuente: ${{ steps.comparar.outputs.fuente }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: ¿Hay cambios desde la release anterior?
+        id: comparar
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fuente_de() { # commit cuya imagen de test corresponde a $1
+            # shellcheck disable=SC2086
+            git log -1 --format=%H "$1" -- $IMAGE_PATHS
+          }
+          sha=$(git rev-parse "refs/tags/${TAG}^{commit}")
+          fuente=$(fuente_de "$sha")
+          echo "fuente=$fuente" >> "$GITHUB_OUTPUT"
+          echo "$TAG ($sha) → imagen de $fuente"
+          saltar=false
+          prev=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vx "$TAG" | head -1 || true)
+          if [ -z "$prev" ]; then
+            echo "sin release anterior: se despliega (si la imagen ya corre en prod, el despliegue lo verá y no hará nada)"
+          else
+            fuente_prev=$(fuente_de "$(git rev-parse "refs/tags/${prev}^{commit}")")
+            if [ "$fuente" = "$fuente_prev" ]; then
+              ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=release&branch=$prev&per_page=10" \
+                --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')
+              if [ "${ok:-0}" -gt 0 ]; then
+                saltar=true
+                echo "Sin cambios desde $prev: producción ya corre la imagen de $fuente. No se despliega." | tee -a "$GITHUB_STEP_SUMMARY"
+              else
+                echo "Mismo código que $prev, pero su despliegue no terminó bien: se despliega"
+              fi
+            else
+              echo "Hay cambios desde $prev ($fuente_prev → $fuente): se despliega"
+            fi
+          fi
+          echo "saltar=$saltar" >> "$GITHUB_OUTPUT"
+
+  deploy-prod:
+    needs: [resolve, cambios]
+    if: needs.cambios.outputs.saltar != 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://wearables.hebos.ai/health
+    # Los tres repos de extras tocan el mismo .env: además de esto, el servidor serializa con flock.
+    concurrency:
+      group: release-prod-open-wearables
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      FUENTE: ${{ needs.cambios.outputs.fuente }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: El commit del tag está en main y contiene a la release anterior
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          SHA=$(git rev-parse "refs/tags/${TAG}^{commit}")
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "ERROR: $TAG ($SHA) no está en origin/main; producción solo sale de main"
+            exit 1
+          fi
+          prev=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vx "$TAG" | head -1 || true)
+          if [ -n "$prev" ] && ! git merge-base --is-ancestor "$prev" "$SHA"; then
+            echo "ERROR: $TAG no contiene a $prev"
+            exit 1
+          fi
+          echo "$TAG -> $SHA (en main${prev:+, contiene $prev})"
+
+      - name: Secrets del environment
+        env:
+          ROLE_ARN: ${{ secrets.AWS_ROLE_ARN_PROD }}
+          INSTANCIA: ${{ secrets.EXTRAS_INSTANCE_ID }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${ROLE_ARN:-}" =~ ^arn:aws:iam::[0-9]{12}:role/hebos-github-actions-prod-extras$ ]]; then
+            echo "ERROR: AWS_ROLE_ARN_PROD (environment production) no es el rol hebos-github-actions-prod-extras"
+            exit 1
+          fi
+          if ! [[ "${INSTANCIA:-}" =~ ^i-[0-9a-f]+$ ]]; then
+            echo "ERROR: EXTRAS_INSTANCE_ID (environment production) vacío o no es un id de EC2"
+            exit 1
+          fi
+          echo "secrets OK"
+
+      - name: Credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN_PROD }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-open-wearables-prod
+
+      - name: Promocionar la imagen de test
+        id: imagen
+        run: |
+          set -euo pipefail
+          SRC="test-${FUENTE:0:12}"
+          MEDIA='["application/vnd.docker.distribution.manifest.v2+json","application/vnd.docker.distribution.manifest.list.v2+json","application/vnd.oci.image.manifest.v1+json","application/vnd.oci.image.index.v1+json"]'
+          ecr_get() { # $1=tag $2=query; "None" si la etiqueta no existe
+            aws ecr batch-get-image --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=$1" \
+              --accepted-media-types "$MEDIA" --query "images[0].$2" --output text
+          }
+          DIGEST=$(ecr_get "$SRC" imageId.imageDigest)
+          if [ -z "$DIGEST" ] || [ "$DIGEST" = "None" ]; then
+            echo "ERROR: no existe $ECR_REPOSITORY:$SRC en ECR: ese commit no ha pasado por test (deploy-test)."
+            exit 1
+          fi
+          MANIFEST=$(ecr_get "$SRC" imageManifest)
+          MEDIA_TYPE=$(ecr_get "$SRC" imageManifestMediaType)
+          echo "$SRC -> $DIGEST"
+          CUR=$(ecr_get "$TAG" imageId.imageDigest)
+          if [ "$CUR" != "None" ] && [ "$CUR" != "$DIGEST" ]; then
+            echo "ERROR: $ECR_REPOSITORY:$TAG ya existe con otro digest ($CUR)"
+            exit 1
+          fi
+          for T in "$TAG" prod; do
+            if ! OUT=$(aws ecr put-image --repository-name "$ECR_REPOSITORY" --image-tag "$T" \
+                  --image-manifest "$MANIFEST" --image-manifest-media-type "$MEDIA_TYPE" 2>&1); then
+              grep -q ImageAlreadyExistsException <<<"$OUT" || { echo "$OUT"; exit 1; }
+            fi
+            [ "$(ecr_get "$T" imageId.imageDigest)" = "$DIGEST" ] || { echo "ERROR: $T no quedó en $DIGEST"; exit 1; }
+            echo "$T -> $DIGEST"
+          done
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Desplegar en la EC2 de extras (SSM)
+        env:
+          INSTANCIA: ${{ secrets.EXTRAS_INSTANCE_ID }}
+          DIGEST: ${{ steps.imagen.outputs.digest }}
+        run: |
+          set -euo pipefail
+          ssm() { # $1=script bash que corre como root en la EC2; imprime su salida y falla si falla
+            local b64 id st=Pending
+            b64=$(printf '%s' "$1" | base64 -w0)
+            id=$(aws ssm send-command --instance-ids "$INSTANCIA" --document-name AWS-RunShellScript \
+              --comment "release open-wearables $TAG" \
+              --parameters "{\"commands\":[\"echo $b64 | base64 -d | bash\"],\"executionTimeout\":[\"1200\"]}" \
+              --query Command.CommandId --output text)
+            for _ in $(seq 1 330); do
+              sleep 4
+              st=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCIA" \
+                --query Status --output text 2>/dev/null || echo Pending)
+              case "$st" in Pending|InProgress|Delayed) ;; *) break ;; esac
+            done
+            aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCIA" \
+              --query StandardOutputContent --output text
+            if [ "$st" != Success ]; then
+              echo "--- $st (comando $id) ---"
+              aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCIA" \
+                --query StandardErrorContent --output text
+              return 1
+            fi
+          }
+
+          # Si la imagen ya es la que corre (p. ej. la primera release tras desplegar a mano), no se toca nada.
+          ACTUAL=$(ssm "grep -E '^${TAG_VAR}=' /opt/hebos/prod-extras/.env | tail -1 | cut -d= -f2-" | tr -d '[:space:]')
+          if [ -n "$ACTUAL" ]; then
+            D_ACTUAL=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=$ACTUAL" \
+              --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)
+            if [ "$D_ACTUAL" = "$DIGEST" ]; then
+              echo "Producción ya corre esta imagen ($TAG_VAR=$ACTUAL, $DIGEST): no se despliega." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "En prod: $TAG_VAR=${ACTUAL:-?} → $TAG"
+
+          REGISTRO="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
+          REMOTO="$(printf 'TAG=%q\nTAG_VAR=%q\nSERVICES=%q\nREGISTRO=%q\nNOMBRE=%q\n' "$TAG" "$TAG_VAR" "$SERVICES" "$REGISTRO" "open-wearables")"
+          CUERPO="$RUNNER_TEMP/remoto.sh"
+          cat > "$CUERPO" <<'EOF'
+          set -euo pipefail
+          cd /opt/hebos/prod-extras
+          exec 9>.release.lock
+          flock -w 900 9
+          como() { runuser -u ec2-user -- "$@"; }
+          grep -q "^${TAG_VAR}=" .env || { echo "ERROR: .env no tiene ${TAG_VAR}"; exit 1; }
+          BAK=".env.bak-$(date +%Y%m%d%H%M%S)-${NOMBRE}-${TAG}"
+          cp -p .env "$BAK"
+          sed -i "s|^${TAG_VAR}=.*|${TAG_VAR}=${TAG}|" .env
+          chown ec2-user:ec2-user .env "$BAK"
+          chmod 600 .env "$BAK"
+          echo "respaldo: /opt/hebos/prod-extras/$BAK"
+          aws ecr get-login-password --region eu-west-3 | como docker login --username AWS --password-stdin "$REGISTRO" >/dev/null
+          # shellcheck disable=SC2086
+          como docker compose pull -q $SERVICES
+          for s in $SERVICES; do
+            como docker compose up -d --no-deps --force-recreate "$s"
+            st=""
+            for _ in $(seq 1 72); do
+              cid=$(como docker compose ps -q "$s")
+              st=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}} {{.RestartCount}}' "$cid" 2>/dev/null || echo "? ? ?")
+              case "$st" in "running healthy "*) break ;; "running - 0") sleep 15; st=$(docker inspect -f '{{.State.Status}} - {{.RestartCount}}' "$cid"); break ;; esac
+              sleep 5
+            done
+            img=$(docker inspect -f '{{.Config.Image}}' "$cid" 2>/dev/null || echo "?")
+            case "$st|$img" in
+              "running healthy "*"|"*":$TAG"|"running - 0|"*":$TAG") echo "$s: $st ($img)" ;;
+              *)
+                echo "ERROR: $s no quedó sano ($st, $img). Últimos logs:"
+                como docker compose logs --tail 80 "$s" || true
+                echo "Volver atrás: cd /opt/hebos/prod-extras && cp -p $BAK .env && runuser -u ec2-user -- docker compose up -d --no-deps $SERVICES"
+                exit 1 ;;
+            esac
+          done
+          como docker compose ps --format '{{.Service}} {{.Image}} {{.Status}}'
+          EOF
+          REMOTO+=$'\n'
+          REMOTO+=$(cat "$CUERPO")
+          ssm "$REMOTO"
+
+      - name: Smoke
+        if: env.HEALTH_URL != ''
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 10); do
+            if curl -fsS --max-time 10 -o /dev/null "$HEALTH_URL"; then echo "smoke OK: $HEALTH_URL"; exit 0; fi
+            sleep 6
+          done
+          echo "ERROR: $HEALTH_URL no responde 200"
+          exit 1
