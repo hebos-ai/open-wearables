@@ -2,6 +2,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query, status
+from fastapi.responses import JSONResponse
 
 from app.database import DbSession
 from app.schemas.model_crud.user_management import (
@@ -12,6 +13,7 @@ from app.schemas.model_crud.user_management import (
 )
 from app.schemas.utils import OldPaginatedResponse
 from app.services import ApiKeyDep, DeveloperDep, user_service
+from app.services.user_erasure_service import erase_user
 
 router = APIRouter()
 
@@ -67,3 +69,21 @@ def delete_user(user_id: UUID, db: DbSession, _developer: DeveloperDep):
 @router.patch("/users/{user_id}", response_model=UserRead)
 def update_user(user_id: UUID, payload: UserUpdate, db: DbSession, _developer: DeveloperDep):
     return user_service.update(db, user_id, payload, raise_404=True)
+
+
+@router.post("/users/{user_id}/erase")
+def erase_user_endpoint(user_id: UUID, db: DbSession, _api_key: ApiKeyDep, force: bool = False) -> JSONResponse:
+    """RGPD art. 17: revoca el permiso en cada marca y borra el usuario con todos sus datos.
+
+    502 si alguna marca no responde (no se borra nada, para reintentar con los tokens);
+    con ``force=true`` se borra igual. Idempotente: un usuario que no existe da 200.
+    """
+    r = erase_user(db, user_id, force=force)
+    body = {
+        "deleted": r.deleted,
+        "not_found": r.not_found,
+        "revoked": r.revoked,
+        "not_revoked": r.not_revoked,
+        "pending": r.pending,
+    }
+    return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY if r.pending else status.HTTP_200_OK, content=body)
