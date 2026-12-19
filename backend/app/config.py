@@ -18,6 +18,7 @@ from app.utils.config_utils import (
     AccessLogLevel,
     EncryptedField,
     EnvironmentType,
+    FakeFernet,
     FernetDecryptorField,
     parse_duration,
 )
@@ -290,6 +291,13 @@ class Settings(BaseSettings):
             self.access_log_level = (
                 AccessLogLevel.ERRORS if self.environment == EnvironmentType.PRODUCTION else AccessLogLevel.ALL
             )
+        return self
+
+    @model_validator(mode="after")
+    def require_master_key_in_production(self) -> "Settings":
+        # MASTER_KEY encrypts OAuth tokens at rest (B-41). Never fall back to plaintext in production.
+        if self.environment == EnvironmentType.PRODUCTION and isinstance(self.fernet_decryptor, FakeFernet):
+            raise ValueError("MASTER_KEY is required in production (encrypts OAuth tokens at rest)")
         return self
 
     @model_validator(mode="after")
