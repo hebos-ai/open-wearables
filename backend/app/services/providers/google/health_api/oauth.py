@@ -32,6 +32,7 @@ class GoogleOAuth(BaseOAuthTemplate):
     auth_method: AuthenticationMethod = AuthenticationMethod.BODY
 
     USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
+    REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 
     @property
     def endpoints(self) -> ProviderEndpoints:
@@ -70,6 +71,19 @@ class GoogleOAuth(BaseOAuthTemplate):
             "prompt": "consent",
         }
         return f"{self.endpoints.authorize_url}?{urlencode(params)}", None
+
+    def deregister_user(self, access_token: str, provider_user_id: str | None = None) -> None:
+        """Revoca el permiso de Hebos en la cuenta de Google (RGPD: baja de la cuenta).
+
+        Acepta access o refresh token; con el refresh se quita el permiso entero.
+        """
+        response = httpx.post(
+            self.REVOKE_URL,
+            data={"token": access_token},
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=30.0,
+        )
+        response.raise_for_status()
 
     def _get_provider_user_info(self, token_response: OAuthTokenResponse, user_id: str) -> dict[str, str | None]:
         """Resolve the Google Health API user id (healthUserId) and email.
